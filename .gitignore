@@ -1,12 +1,40 @@
-﻿.venv/
+# ---- Python / moi truong ----
+.venv/
+venv/
 __pycache__/
 *.py[cod]
 *.log
-data/video*.mp4
-data/frames/
-data/colmap_workspace/
-data/sparse/
-data/pointclouds*/
-data/pc_output/
-data/*.db
-data/*.bin
+.ipynb_checkpoints/
+
+# ---- Du lieu: KHONG push len GitHub (chia se qua Google Drive) ----
+# Bo qua toan bo data/, chi giu cac file .gitkeep de giu cau truc thu muc
+data/**
+!data/**/
+!data/**/.gitkeep
+# picks.json (vai cap diem chon tay cho buoc 04) rat nho -> cho phep push de ca nhom dung chung
+!data/reg/picks.json
+
+# ---- Ket qua danh gia (sinh lai duoc bang run_pipeline.py) ----
+results/
+
+# ---- File lon, du nam o dau trong repo ----
+*.mp4
+*.avi
+*.mov
+*.ply
+*.pcd
+*.las
+*.laz
+*.ifc
+*.nwd
+*.obj
+*.fbx
+*.npy
+*.db
+*.bin
+
+# ---- COLMAP ----
+colmap_workspace/
+sparse/
+dense/
+pointclouds/
