@@ -118,11 +118,10 @@ with open(log_path, "w", newline="", encoding="utf-8") as f:
             if scale < 1.0:
                 frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
             name = f"frame_{saved:05d}.jpg"
-            cv2.imwrite(
-                str(OUTPUT_DIR / name),
-                frame,
-                [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
-            )
+            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+            if not ok:
+                raise IOError(f"Khong ma hoa duoc frame {idx}")
+            buf.tofile(str(OUTPUT_DIR / name))
             writer.writerow([name, idx, f"{idx / fps:.2f}", f"{scores[idx]:.1f}"])
             saved += 1
         else:

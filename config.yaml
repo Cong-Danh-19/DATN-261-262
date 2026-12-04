@@ -5,9 +5,9 @@
 
 # --- Duong dan du lieu (dung lai trong phan "args" ben duoi bang {ten}) -------
 paths:
-  video:          data/video.mp4                    # video goc (M1)
+  video:          data/video1.mp4                   # video goc (M1) - 01_prep_video.py doc dung ten nay
   frames_dir:     data/frames                       # anh da cat + loc mo (M1)
-  colmap_pc:      data/pc_output/colmap.ply         # point cloud tu COLMAP (M1)
+  colmap_pc:      data/pointclouds/dense_room_fused.ply  # point cloud dense tu COLMAP (M1)
   ifc:            data/bim/PLM.ifc                  # file BIM
   bim_dir:        data/bim                          # noi 03 xuat cau kien
   bim_merged:     data/bim/bim_merged.ply           # BIM gop (dich de can chinh)
@@ -29,7 +29,7 @@ steps:
     enabled: true
     inputs:  ["{video}"]
     outputs: ["{frames_dir}/frames_log.csv"]
-    args: []          # script hien dang ghi cung duong dan ben trong file
+    args: []          # 01_prep_video.py tu doc data/video1.mp4, ghi data/frames/
 
   - id: 2
     name: run_colmap
@@ -38,7 +38,7 @@ steps:
     enabled: true
     inputs:  ["{frames_dir}/frames_log.csv"]
     outputs: ["{colmap_pc}"]
-    args: ["--frames", "{frames_dir}", "--out", "{colmap_pc}"]
+    args: []          # 02_run_colmap.py tu doc data/frames, ghi data/pointclouds/ (them "--cpu-sfm" neu khong co GPU)
 
   - id: 3
     name: bim_parser
