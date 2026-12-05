@@ -1,228 +1,312 @@
+"""
+02_run_colmap.py — Pipeline tái tạo 3D (SfM + MVS + Lọc Point Cloud + Poisson Mesh).
+
+Các bước:
+1. Feature Extraction (SIFT)
+2. Feature Matching (Sequential + Loop Detection)
+3. Sparse Reconstruction (Incremental SfM)
+4. Image Undistortion
+5. Dense Stereo Matching (PatchMatch)
+6. Stereo Fusion -> fused.ply
+7. Lọc nhiễu Point Cloud & Dựng lưới bề mặt Poisson (Open3D)
+"""
+
 import argparse
 import os
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+import time
 from pathlib import Path
 
-# ===== Cấu hình tự động đa nền tảng (Windows & Linux) =====
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-BASE = PROJECT_ROOT / "data"
-
-_local_colmap = BASE / "bin" / ("colmap.exe" if os.name == "nt" else "colmap")
-COLMAP = str(_local_colmap) if _local_colmap.exists() else (shutil.which("colmap") or "colmap")
-
-IMAGE_DIR = BASE / "frames"
-VOCAB_TREE = BASE / "vocab_tree_flickr100K_words32K.bin"
-
-WORKSPACE = BASE / "colmap_workspace"
-DB_PATH = WORKSPACE / "datn.db"
-SPARSE_DIR = WORKSPACE / "sparse"
-DENSE_DIR = WORKSPACE / "dense"
-
-PC_OUT_DIR = BASE / "pointclouds"
-SPARSE_PLY = PC_OUT_DIR / "sparse_room.ply"
-FUSED_PLY = PC_OUT_DIR / "dense_room_fused.ply"
-MESHED_PLY = PC_OUT_DIR / "dense_room_meshed.ply"
+import numpy as np
+import open3d as o3d
 
 
-def run_cmd(cmd):
-    cmd_str = [str(c) for c in cmd]
-    print(f"\n[RUNNING]: {' '.join(cmd_str)}")
-    subprocess.run(cmd_str, check=True)
+def run_cmd(cmd: list[str], step_name: str) -> None:
+    print(f"\n{'=' * 70}")
+    print(f"[BƯỚC] {step_name}")
+    print(f"[LỆNH] {' '.join(cmd)}")
+    print(f"{'=' * 70}\n")
+
+    t0 = time.time()
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert process.stdout is not None
+    for line in process.stdout:
+        print(line, end="")
+    ret = process.wait()
+    elapsed = time.time() - t0
+
+    if ret != 0:
+        raise RuntimeError(f"Bước '{step_name}' thất bại (exit code {ret}) sau {elapsed:.1f}s.")
+    print(f"\n[OK] Hoàn thành '{step_name}' trong {elapsed:.1f}s")
 
 
-def is_colmap_311_or_newer() -> bool:
-    """Kiểm tra xem COLMAP dùng prefix --FeatureExtraction (3.10+) hay --SiftExtraction (3.8)."""
-    try:
-        res = subprocess.run([COLMAP, "feature_extractor", "--help"], capture_output=True, text=True)
-        return "--FeatureExtraction.use_gpu" in (res.stdout + res.stderr)
-    except Exception:
-        return False
+def find_vocab_tree(workspace_dir: Path) -> Path | None:
+    candidates = [
+        workspace_dir / "vocab_tree.bin",
+        Path("data/vocab_tree_flickr100K_words32K.bin"),
+        Path("data/vocab_tree.bin"),
+        Path("/usr/local/share/colmap/vocab_tree.bin"),
+        Path("/usr/share/colmap/vocab_tree.bin"),
+    ]
+    for p in candidates:
+        if p.exists() and p.stat().st_size > 1_000_000:
+            return p
+    return None
 
 
-def find_best_sparse_model(sparse_root: Path) -> Path:
-    """Tự động tìm model COLMAP lớn nhất (nhiều ảnh đăng ký nhất) thay vì fix cứng '0'."""
-    if not sparse_root.exists():
-        sys.exit(f"[LỖI] Không tìm thấy thư mục sparse: {sparse_root}")
-    if (sparse_root / "cameras.bin").exists():
-        return sparse_root
-    subs = [p for p in sparse_root.iterdir() if p.is_dir() and (p / "images.bin").exists()]
-    if not subs:
-        sys.exit(f"[LỖI] Không có model COLMAP hợp lệ trong {sparse_root}")
-    if len(subs) > 1:
-        print(f"[CẢNH BÁO] Có {len(subs)} sub-models tách rời, đang chọn model lớn nhất.")
-    return max(subs, key=lambda p: (p / "images.bin").stat().st_size)
+def pick_largest_sparse_model(sparse_dir: Path) -> Path:
+    subdirs = [d for d in sparse_dir.iterdir() if d.is_dir()]
+    if not subdirs:
+        raise RuntimeError(f"Không tìm thấy mô hình sparse nào trong {sparse_dir}")
+    best = max(subdirs, key=lambda d: (d / "points3D.bin").stat().st_size if (d / "points3D.bin").exists() else 0)
+    print(f"Đã chọn mô hình sparse lớn nhất: {best}")
+    return best
 
 
-def run_colmap_pipeline(
-    from_step: int = 1,
-    stop_after_undistort: bool = False,
-    matcher: str = "sequential",
-    use_gpu: str = "1",
-    max_image_size: str = "1920"
-):
-    if not Path(COLMAP).exists() and not shutil.which(COLMAP):
-        sys.exit(f"[LỖI] Không tìm thấy lệnh COLMAP ({COLMAP}). Hãy kích hoạt conda env hoặc kiểm tra PATH!")
-    if not IMAGE_DIR.exists() or not any(IMAGE_DIR.glob("*.jpg")):
-        sys.exit(f"[LỖI] Thư mục ảnh {IMAGE_DIR} trống. Hãy chạy src/01_prep_video.py trước!")
+def clean_and_filter_pointcloud(
+    input_ply: Path,
+    clean_ply: Path,
+    mesh_ply: Path,
+    voxel_size: float = 0.015,
+    max_points_for_mesh: int = 1_500_000,
+    poisson_depth: int = 9,
+) -> None:
+    print(f"\n{'=' * 70}")
+    print("[BƯỚC 7] Lọc nhiễu Point Cloud & Dựng Mesh bằng Open3D")
+    print(f"{'=' * 70}\n")
 
-    WORKSPACE.mkdir(parents=True, exist_ok=True)
-    SPARSE_DIR.mkdir(parents=True, exist_ok=True)
-    DENSE_DIR.mkdir(parents=True, exist_ok=True)
-    PC_OUT_DIR.mkdir(parents=True, exist_ok=True)
+    if not input_ply.exists():
+        raise FileNotFoundError(f"Không tìm thấy dense point cloud: {input_ply}")
 
-    new_cli = is_colmap_311_or_newer()
-    ext_gpu_flag = "--FeatureExtraction.use_gpu" if new_cli else "--SiftExtraction.use_gpu"
-    match_gpu_flag = "--FeatureMatching.use_gpu" if new_cli else "--SiftMatching.use_gpu"
+    pcd = o3d.io.read_point_cloud(str(input_ply))
+    n_raw = len(pcd.points)
+    print(f"Point cloud gốc: {n_raw:,} điểm")
+    if n_raw == 0:
+        raise RuntimeError("Point cloud rỗng.")
 
-    # 1. Feature Extraction
-    if from_step <= 1:
-        if DB_PATH.exists():
-            backup_db = WORKSPACE / f"datn_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
-            DB_PATH.rename(backup_db)
-            print(f"[INFO] Đã backup database cũ sang: {backup_db.name}")
+    # 1. Voxel downsampling
+    pcd_down = pcd.voxel_down_sample(voxel_size=voxel_size)
+    print(f"Sau Voxel Downsample ({voxel_size}m): {len(pcd_down.points):,} điểm")
 
-        extract_cmd = [
-            COLMAP, "feature_extractor",
-            "--database_path", DB_PATH,
-            "--image_path", IMAGE_DIR,
-            "--ImageReader.camera_model", "OPENCV",
-            "--ImageReader.single_camera", "1",
-            ext_gpu_flag, use_gpu,
-            "--SiftExtraction.max_num_features", "8192"
+    # 2. Statistical Outlier Removal (SOR)
+    pcd_sor, _ = pcd_down.remove_statistical_outlier(nb_neighbors=30, std_ratio=1.5)
+    print(f"Sau Statistical Outlier Removal: {len(pcd_sor.points):,} điểm")
+
+    # 3. Radius Outlier Removal (ROR)
+    pcd_rad, _ = pcd_sor.remove_radius_outlier(nb_points=12, radius=voxel_size * 3.5)
+    print(f"Sau Radius Outlier Removal: {len(pcd_rad.points):,} điểm")
+
+    # 4. Giữ lại cụm liên thông lớn nhất (DBSCAN)
+    labels = np.array(pcd_rad.cluster_dbscan(eps=voxel_size * 6.0, min_points=30, print_progress=False))
+    if len(labels) > 0 and labels.max() >= 0:
+        counts = np.bincount(labels[labels >= 0])
+        largest_cluster = int(np.argmax(counts))
+        inliers = np.where(labels == largest_cluster)[0]
+        pcd_final = pcd_rad.select_by_index(inliers)
+        print(f"Sau lọc cụm liên thông chính (cluster #{largest_cluster}): {len(pcd_final.points):,} điểm")
+    else:
+        pcd_final = pcd_rad
+
+    clean_ply.parent.mkdir(parents=True, exist_ok=True)
+    o3d.io.write_point_cloud(str(clean_ply), pcd_final, write_ascii=False)
+    print(f"[OK] Đã lưu point cloud sạch: {clean_ply}")
+
+    # Giới hạn số điểm trước khi chạy MST Normal Orientation để tránh treo/tràn RAM
+    if len(pcd_final.points) > max_points_for_mesh:
+        ratio = max_points_for_mesh / len(pcd_final.points)
+        print(f"Giảm mẫu ngẫu nhiên xuống {max_points_for_mesh:,} điểm (tỷ lệ {ratio:.2f}) để tối ưu dựng Mesh...")
+        pcd_mesh_in = pcd_final.random_down_sample(ratio)
+    else:
+        pcd_mesh_in = pcd_final
+
+    # 5. Ước lượng vector pháp tuyến & dựng lưới Poisson
+    print("Đang ước lượng vector pháp tuyến (k=15) và dựng lưới Poisson...")
+    pcd_mesh_in.estimate_normals(
+        search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 4.0, max_nn=30)
+    )
+    pcd_mesh_in.orient_normals_consistent_tangent_plane(15)
+
+    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+        pcd_mesh_in, depth=poisson_depth, linear_fit=True
+    )
+    densities = np.asarray(densities)
+    vertices_to_remove = densities < np.quantile(densities, 0.05)
+    mesh.remove_vertices_by_mask(vertices_to_remove)
+    mesh.compute_vertex_normals()
+
+    o3d.io.write_triangle_mesh(str(mesh_ply), mesh)
+    print(f"[OK] Đã lưu mesh 3D: {mesh_ply} ({len(mesh.vertices):,} đỉnh, {len(mesh.triangles):,} tam giác)")
+
+
+def main():
+    script_name = Path(__file__).name
+    parser = argparse.ArgumentParser(description="Chạy pipeline tái tạo 3D COLMAP + Open3D.")
+    parser.add_argument("--frames-dir", type=Path, default=Path("data/frames"), help="Thư mục chứa ảnh đầu vào")
+    parser.add_argument("--workspace", type=Path, default=Path("data/colmap_workspace"), help="Thư mục workspace COLMAP")
+    parser.add_argument("--out-dir", type=Path, default=Path("data/pointclouds"), help="Thư mục lưu file .ply đầu ra")
+    parser.add_argument("--from-step", type=int, default=1, choices=range(1, 8), help="Bắt đầu từ bước (1..7)")
+    parser.add_argument("--stop-after-undistort", action="store_true", help="Dừng sau bước 4 (nếu server không có CUDA)")
+    parser.add_argument("--cpu-sfm", action="store_true", help="Chạy SfM bước 1-2 hoàn toàn trên CPU")
+    parser.add_argument("--voxel-size", type=float, default=0.015, help="Kích thước voxel lọc nhiễu (mét)")
+    parser.add_argument("--poisson-depth", type=int, default=9, help="Độ sâu cây octree cho Poisson Mesh")
+    args = parser.parse_args()
+
+    colmap_bin = shutil.which("colmap")
+    if colmap_bin is None:
+        raise RuntimeError("Không tìm thấy lệnh 'colmap' trong PATH.")
+
+    frames_dir: Path = args.frames_dir
+    workspace_dir: Path = args.workspace
+    db_path = workspace_dir / "database.db"
+    sparse_dir = workspace_dir / "sparse"
+    dense_dir = workspace_dir / "dense"
+    fused_ply = dense_dir / "fused.ply"
+
+    clean_ply = args.out_dir / "room_clean.ply"
+    mesh_ply = args.out_dir / "room_mesh.ply"
+
+    if not frames_dir.exists() or not any(frames_dir.glob("*.jpg")):
+        raise RuntimeError(f"Chưa có ảnh trong {frames_dir}. Hãy chạy script trích xuất frame trước.")
+
+    if args.from_step == 1 and workspace_dir.exists():
+        print(f"Xóa workspace cũ: {workspace_dir}")
+        shutil.rmtree(workspace_dir)
+
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    sparse_dir.mkdir(parents=True, exist_ok=True)
+    dense_dir.mkdir(parents=True, exist_ok=True)
+
+    use_gpu_sfm = "0" if args.cpu_sfm else "1"
+    if args.cpu_sfm:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+    # Bước 1: Feature Extraction
+    if args.from_step <= 1:
+        run_cmd(
+            [
+                colmap_bin, "feature_extractor",
+                "--database_path", str(db_path),
+                "--image_path", str(frames_dir),
+                "--ImageReader.camera_model", "OPENCV",
+                "--ImageReader.single_camera", "1",
+                "--SiftExtraction.use_gpu", use_gpu_sfm,
+                "--SiftExtraction.max_num_features", "8192",
+            ],
+            "1/7 Feature Extraction (SIFT)",
+        )
+
+    # Bước 2: Sequential Matching
+    if args.from_step <= 2:
+        match_cmd = [
+            colmap_bin, "sequential_matcher",
+            "--database_path", str(db_path),
+            "--SiftMatching.use_gpu", use_gpu_sfm,
+            "--SequentialMatching.overlap", "12",
+            "--SequentialMatching.quadratic_overlap", "1",
         ]
-        # Affine shape & domain size pooling chỉ bật khi chạy CPU (GPU không hỗ trợ trong SiftGPU)
-        if use_gpu == "0":
-            extract_cmd.extend([
-                "--SiftExtraction.estimate_affine_shape", "1",
-                "--SiftExtraction.domain_size_pooling", "1"
-            ])
-        run_cmd(extract_cmd)
-
-    # 2. Feature Matching
-    if from_step <= 2:
-        if matcher == "sequential":
-            match_args = [
-                COLMAP, "sequential_matcher",
-                "--database_path", DB_PATH,
-                match_gpu_flag, use_gpu,
-                "--SequentialMatching.overlap", "15",
-                "--SequentialMatching.quadratic_overlap", "1"
+        vocab_tree = find_vocab_tree(workspace_dir)
+        if vocab_tree is not None:
+            print(f"Phát hiện vocab tree: {vocab_tree} -> bật Loop Detection.")
+            match_cmd += [
+                "--SequentialMatching.loop_detection", "1",
+                "--SequentialMatching.vocab_tree_path", str(vocab_tree),
             ]
-            if new_cli:
-                # COLMAP 3.11+ tự động tải vocab_tree mặc định nếu bật loop_detection=1
-                match_args.extend(["--SequentialMatching.loop_detection", "1"])
-            elif VOCAB_TREE.exists():
-                match_args.extend([
-                    "--SequentialMatching.loop_detection", "1",
-                    "--SequentialMatching.vocab_tree_path", str(VOCAB_TREE)
-                ])
-            else:
-                print(f"[CẢNH BÁO] Không thấy {VOCAB_TREE.name}, tắt loop_detection.")
-            run_cmd(match_args)
-        else:
-            run_cmd([
-                COLMAP, "exhaustive_matcher",
-                "--database_path", DB_PATH,
-                match_gpu_flag, use_gpu
-            ])
+        run_cmd(match_cmd, "2/7 Sequential Feature Matching")
 
-    # 3. Sparse Reconstruction (SfM + Bundle Adjustment)
-    if from_step <= 3:
-        if SPARSE_DIR.exists():
-            shutil.rmtree(SPARSE_DIR)
-        SPARSE_DIR.mkdir(parents=True, exist_ok=True)
+    # Bước 3: Sparse Reconstruction
+    if args.from_step <= 3:
+        run_cmd(
+            [
+                colmap_bin, "mapper",
+                "--database_path", str(db_path),
+                "--image_path", str(frames_dir),
+                "--output_path", str(sparse_dir),
+                "--Mapper.ba_refine_focal_length", "1",
+                "--Mapper.ba_refine_principal_point", "0",
+                "--Mapper.ba_refine_extra_params", "1",
+                "--Mapper.min_num_matches", "15",
+            ],
+            "3/7 Sparse Reconstruction (Incremental SfM)",
+        )
 
-        run_cmd([
-            COLMAP, "mapper",
-            "--database_path", DB_PATH,
-            "--image_path", IMAGE_DIR,
-            "--output_path", SPARSE_DIR,
-            "--Mapper.ba_global_max_num_iterations", "75",
-            "--Mapper.ba_global_max_refinements", "3"
-        ])
+    best_sparse = pick_largest_sparse_model(sparse_dir)
 
-    best_model = find_best_sparse_model(SPARSE_DIR)
-    print(f"\n[INFO] Model thưa được chọn: {best_model}")
-    run_cmd([COLMAP, "model_analyzer", "--path", best_model])
-    run_cmd([
-        COLMAP, "model_converter",
-        "--input_path", best_model,
-        "--output_path", SPARSE_PLY,
-        "--output_type", "PLY"
-    ])
+    # Bước 4: Image Undistortion
+    if args.from_step <= 4:
+        run_cmd(
+            [
+                colmap_bin, "image_undistorter",
+                "--image_path", str(frames_dir),
+                "--input_path", str(best_sparse),
+                "--output_path", str(dense_dir),
+                "--output_type", "COLMAP",
+                "--max_image_size", "2000",
+            ],
+            "4/7 Image Undistortion",
+        )
 
-    # 4. Image Undistortion
-    if from_step <= 4:
-        if DENSE_DIR.exists():
-            shutil.rmtree(DENSE_DIR)
-        DENSE_DIR.mkdir(parents=True, exist_ok=True)
-
-        run_cmd([
-            COLMAP, "image_undistorter",
-            "--image_path", IMAGE_DIR,
-            "--input_path", best_model,
-            "--output_path", DENSE_DIR,
-            "--output_type", "COLMAP",
-            "--max_image_size", max_image_size
-        ])
-
-    if stop_after_undistort:
-        print(f"\n[TẠM DỪNG SAU BƯỚC 4] Workspace đã sẵn sàng tại: {DENSE_DIR}")
-        print("Khi có GPU, chạy tiếp lệnh: python src/02_run_colmap.py --from-step 5")
+    if args.stop_after_undistort:
+        print(f"\n[DỪNG] Đã hoàn thành tới bước 4. Chạy tiếp MVS bằng: python src/{script_name} --from-step 5")
         return
 
-    # 5. PatchMatch Stereo
-    if from_step <= 5:
-        run_cmd([
-            COLMAP, "patch_match_stereo",
-            "--workspace_path", DENSE_DIR,
-            "--workspace_format", "COLMAP",
-            "--PatchMatchStereo.geom_consistency", "true"
-        ])
+    # Bước 5: PatchMatch Stereo
+    if args.from_step <= 5:
+        run_cmd(
+            [
+                colmap_bin, "patch_match_stereo",
+                "--workspace_path", str(dense_dir),
+                "--workspace_format", "COLMAP",
+                "--PatchMatchStereo.geom_consistency", "1",
+                "--PatchMatchStereo.window_radius", "5",
+                "--PatchMatchStereo.num_iterations", "5",
+            ],
+            "5/7 Dense Stereo Matching (PatchMatch - yêu cầu CUDA)",
+        )
 
-    # 6. Stereo Fusion
-    if from_step <= 6:
-        run_cmd([
-            COLMAP, "stereo_fusion",
-            "--workspace_path", DENSE_DIR,
-            "--workspace_format", "COLMAP",
-            "--input_type", "geometric",
-            "--output_path", FUSED_PLY
-        ])
+    # Bước 6: Stereo Fusion
+    if args.from_step <= 6:
+        run_cmd(
+            [
+                colmap_bin, "stereo_fusion",
+                "--workspace_path", str(dense_dir),
+                "--workspace_format", "COLMAP",
+                "--input_type", "geometric",
+                "--output_path", str(fused_ply),
+                "--StereoFusion.min_num_pixels", "3",
+            ],
+            "6/7 Stereo Fusion -> fused.ply",
+        )
 
-    # 7. Poisson Meshing
-    if from_step <= 7:
-        run_cmd([
-            COLMAP, "poisson_mesher",
-            "--input_path", FUSED_PLY,
-            "--output_path", MESHED_PLY,
-            "--PoissonMeshing.trim", "7"
-        ])
+    # Bước 7: Clean & Mesh
+    if args.from_step <= 7:
+        clean_and_filter_pointcloud(
+            input_ply=fused_ply,
+            clean_ply=clean_ply,
+            mesh_ply=mesh_ply,
+            voxel_size=args.voxel_size,
+            poisson_depth=args.poisson_depth,
+        )
 
-    print("\n================ HOÀN TẤT TOÀN BỘ PIPELINE ================")
-    print(f"1. Sparse Point Cloud : {SPARSE_PLY}")
-    print(f"2. Dense Point Cloud  : {FUSED_PLY}")
-    print(f"3. Dense 3D Mesh      : {MESHED_PLY}")
+    print(f"\n{'=' * 70}")
+    print("HOÀN TẤT TOÀN BỘ PIPELINE!")
+    print(f"  - Sparse model   : {best_sparse}")
+    print(f"  - Dense raw PLY  : {fused_ply}")
+    print(f"  - Point cloud sạch: {clean_ply}")
+    print(f"  - Mesh 3D        : {mesh_ply}")
+    print(f"{'=' * 70}")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Chạy toàn bộ pipeline COLMAP từ frames -> Dense 3D Model")
-    parser.add_argument("--from-step", type=int, default=1, choices=[1, 2, 3, 4, 5, 6, 7],
-                        help="Bắt đầu từ bước mấy (1=đầu đến cuối, 5=chạy tiếp phần Dense trên GPU)")
-    parser.add_argument("--stop-after-undistort", action="store_true",
-                        help="Dừng sau bước 4 (dùng khi đang chạy tạm trên CPU chưa có GPU)")
-    parser.add_argument("--cpu-sfm", action="store_true",
-                        help="Dùng CPU cho bước 1 & 2 (nếu máy chưa lắp GPU)")
-    parser.add_argument("--matcher", type=str, default="sequential", choices=["sequential", "exhaustive"],
-                        help="Kiểu khớp ảnh: sequential (mặc định cho video) hoặc exhaustive")
-    args = parser.parse_args()
-
-    run_colmap_pipeline(
-        from_step=args.from_step,
-        stop_after_undistort=args.stop_after_undistort,
-        matcher=args.matcher,
-        use_gpu="0" if args.cpu_sfm else "1"
-    )
+    try:
+        main()
+    except Exception as exc:
+        print(f"\n[LỖI] {exc}", file=sys.stderr)
+        sys.exit(1)
