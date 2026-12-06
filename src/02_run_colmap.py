@@ -1,14 +1,6 @@
 """
 02_run_colmap.py — Pipeline tái tạo 3D (SfM + MVS + Lọc Point Cloud + Poisson Mesh).
-
-Các bước:
-1. Feature Extraction (SIFT)
-2. Feature Matching (Sequential + Loop Detection)
-3. Sparse Reconstruction (Incremental SfM)
-4. Image Undistortion
-5. Dense Stereo Matching (PatchMatch)
-6. Stereo Fusion -> fused.ply
-7. Lọc nhiễu Point Cloud & Dựng lưới bề mặt Poisson (Open3D)
+Hỗ trợ cả COLMAP 3.8 (--SiftExtraction) và COLMAP 3.11+ (--FeatureExtraction).
 """
 
 import argparse
@@ -20,7 +12,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-import open3d as o3d
 
 
 def run_cmd(cmd: list[str], step_name: str) -> None:
@@ -46,6 +37,14 @@ def run_cmd(cmd: list[str], step_name: str) -> None:
     if ret != 0:
         raise RuntimeError(f"Bước '{step_name}' thất bại (exit code {ret}) sau {elapsed:.1f}s.")
     print(f"\n[OK] Hoàn thành '{step_name}' trong {elapsed:.1f}s")
+
+
+def is_colmap_311_or_newer(colmap_bin: str) -> bool:
+    try:
+        res = subprocess.run([colmap_bin, "feature_extractor", "--help"], capture_output=True, text=True)
+        return "--FeatureExtraction.use_gpu" in (res.stdout + res.stderr)
+    except Exception:
+        return False
 
 
 def find_vocab_tree(workspace_dir: Path) -> Path | None:
@@ -79,6 +78,8 @@ def clean_and_filter_pointcloud(
     max_points_for_mesh: int = 1_500_000,
     poisson_depth: int = 9,
 ) -> None:
+    import open3d as o3d
+
     print(f"\n{'=' * 70}")
     print("[BƯỚC 7] Lọc nhiễu Point Cloud & Dựng Mesh bằng Open3D")
     print(f"{'=' * 70}\n")
@@ -119,7 +120,7 @@ def clean_and_filter_pointcloud(
     o3d.io.write_point_cloud(str(clean_ply), pcd_final, write_ascii=False)
     print(f"[OK] Đã lưu point cloud sạch: {clean_ply}")
 
-    # Giới hạn số điểm trước khi chạy MST Normal Orientation để tránh treo/tràn RAM
+    # Giới hạn số điểm trước khi chạy MST Normal Orientation
     if len(pcd_final.points) > max_points_for_mesh:
         ratio = max_points_for_mesh / len(pcd_final.points)
         print(f"Giảm mẫu ngẫu nhiên xuống {max_points_for_mesh:,} điểm (tỷ lệ {ratio:.2f}) để tối ưu dựng Mesh...")
@@ -153,15 +154,11 @@ def main():
     parser.add_argument("--workspace", type=Path, default=Path("data/colmap_workspace"), help="Thư mục workspace COLMAP")
     parser.add_argument("--out-dir", type=Path, default=Path("data/pointclouds"), help="Thư mục lưu file .ply đầu ra")
     parser.add_argument("--from-step", type=int, default=1, choices=range(1, 8), help="Bắt đầu từ bước (1..7)")
-    parser.add_argument("--stop-after-undistort", action="store_true", help="Dừng sau bước 4 (nếu server không có CUDA)")
+    parser.add_argument("--stop-after-undistort", action="store_true", help="Dừng sau bước 4")
     parser.add_argument("--cpu-sfm", action="store_true", help="Chạy SfM bước 1-2 hoàn toàn trên CPU")
     parser.add_argument("--voxel-size", type=float, default=0.015, help="Kích thước voxel lọc nhiễu (mét)")
     parser.add_argument("--poisson-depth", type=int, default=9, help="Độ sâu cây octree cho Poisson Mesh")
     args = parser.parse_args()
-
-    colmap_bin = shutil.which("colmap")
-    if colmap_bin is None:
-        raise RuntimeError("Không tìm thấy lệnh 'colmap' trong PATH.")
 
     frames_dir: Path = args.frames_dir
     workspace_dir: Path = args.workspace
@@ -172,6 +169,21 @@ def main():
 
     clean_ply = args.out_dir / "room_clean.ply"
     mesh_ply = args.out_dir / "room_mesh.ply"
+
+    # Nếu chỉ chạy bước 7 (Open3D), không cần kiểm tra binary colmap
+    if args.from_step == 7:
+        clean_and_filter_pointcloud(
+            input_ply=fused_ply,
+            clean_ply=clean_ply,
+            mesh_ply=mesh_ply,
+            voxel_size=args.voxel_size,
+            poisson_depth=args.poisson_depth,
+        )
+        return
+
+    colmap_bin = shutil.which("colmap")
+    if colmap_bin is None:
+        raise RuntimeError("Không tìm thấy lệnh 'colmap' trong PATH.")
 
     if not frames_dir.exists() or not any(frames_dir.glob("*.jpg")):
         raise RuntimeError(f"Chưa có ảnh trong {frames_dir}. Hãy chạy script trích xuất frame trước.")
@@ -184,7 +196,11 @@ def main():
     sparse_dir.mkdir(parents=True, exist_ok=True)
     dense_dir.mkdir(parents=True, exist_ok=True)
 
+    new_cli = is_colmap_311_or_newer(colmap_bin)
+    ext_gpu_flag = "--FeatureExtraction.use_gpu" if new_cli else "--SiftExtraction.use_gpu"
+    match_gpu_flag = "--FeatureMatching.use_gpu" if new_cli else "--SiftMatching.use_gpu"
     use_gpu_sfm = "0" if args.cpu_sfm else "1"
+
     if args.cpu_sfm:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -197,7 +213,7 @@ def main():
                 "--image_path", str(frames_dir),
                 "--ImageReader.camera_model", "OPENCV",
                 "--ImageReader.single_camera", "1",
-                "--SiftExtraction.use_gpu", use_gpu_sfm,
+                ext_gpu_flag, use_gpu_sfm,
                 "--SiftExtraction.max_num_features", "8192",
             ],
             "1/7 Feature Extraction (SIFT)",
@@ -208,17 +224,20 @@ def main():
         match_cmd = [
             colmap_bin, "sequential_matcher",
             "--database_path", str(db_path),
-            "--SiftMatching.use_gpu", use_gpu_sfm,
+            match_gpu_flag, use_gpu_sfm,
             "--SequentialMatching.overlap", "12",
             "--SequentialMatching.quadratic_overlap", "1",
         ]
-        vocab_tree = find_vocab_tree(workspace_dir)
-        if vocab_tree is not None:
-            print(f"Phát hiện vocab tree: {vocab_tree} -> bật Loop Detection.")
-            match_cmd += [
-                "--SequentialMatching.loop_detection", "1",
-                "--SequentialMatching.vocab_tree_path", str(vocab_tree),
-            ]
+        if new_cli:
+            match_cmd += ["--SequentialMatching.loop_detection", "1"]
+        else:
+            vocab_tree = find_vocab_tree(workspace_dir)
+            if vocab_tree is not None:
+                print(f"Phát hiện vocab tree: {vocab_tree} -> bật Loop Detection.")
+                match_cmd += [
+                    "--SequentialMatching.loop_detection", "1",
+                    "--SequentialMatching.vocab_tree_path", str(vocab_tree),
+                ]
         run_cmd(match_cmd, "2/7 Sequential Feature Matching")
 
     # Bước 3: Sparse Reconstruction
@@ -297,10 +316,10 @@ def main():
 
     print(f"\n{'=' * 70}")
     print("HOÀN TẤT TOÀN BỘ PIPELINE!")
-    print(f"  - Sparse model   : {best_sparse}")
-    print(f"  - Dense raw PLY  : {fused_ply}")
+    print(f"  - Sparse model    : {best_sparse}")
+    print(f"  - Dense raw PLY   : {fused_ply}")
     print(f"  - Point cloud sạch: {clean_ply}")
-    print(f"  - Mesh 3D        : {mesh_ply}")
+    print(f"  - Mesh 3D         : {mesh_ply}")
     print(f"{'=' * 70}")
 
 
