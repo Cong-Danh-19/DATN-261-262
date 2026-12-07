@@ -150,7 +150,7 @@ def extract_frames(
 
 def main():
     parser = argparse.ArgumentParser(description="Trích xuất frame chất lượng cao cho COLMAP.")
-    parser.add_argument("--video", type=Path, default=Path("data/meeting_room.mp4"), help="Đường dẫn video đầu vào")
+    parser.add_argument("--video", type=Path, default=Path("data/video1.mp4"), help="Đường dẫn video đầu vào")
     parser.add_argument("--out", type=Path, default=Path("data/frames"), help="Thư mục lưu ảnh đầu ra")
     parser.add_argument("--fps", type=float, default=2.0, help="Số frame/giây mục tiêu")
     parser.add_argument("--max-frames", type=int, default=350, help="Giới hạn số lượng ảnh tối đa")

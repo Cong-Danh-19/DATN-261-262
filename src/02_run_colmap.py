@@ -1,5 +1,5 @@
 """
-02_run_colmap.py — Pipeline tái tạo 3D (SfM + MVS + Lọc Point Cloud + Poisson Mesh).
+02_run_colmap.py — Pipeline tái tạo 3D (SfM + CLAHE + MVS + Lọc Khối Khép Kín OBB & Poisson Mesh).
 Hỗ trợ cả COLMAP 3.8 (--SiftExtraction) và COLMAP 3.11+ (--FeatureExtraction).
 """
 
@@ -47,20 +47,6 @@ def is_colmap_311_or_newer(colmap_bin: str) -> bool:
         return False
 
 
-def find_vocab_tree(workspace_dir: Path) -> Path | None:
-    candidates = [
-        workspace_dir / "vocab_tree.bin",
-        Path("data/vocab_tree_flickr100K_words32K.bin"),
-        Path("data/vocab_tree.bin"),
-        Path("/usr/local/share/colmap/vocab_tree.bin"),
-        Path("/usr/share/colmap/vocab_tree.bin"),
-    ]
-    for p in candidates:
-        if p.exists() and p.stat().st_size > 1_000_000:
-            return p
-    return None
-
-
 def pick_largest_sparse_model(sparse_dir: Path) -> Path:
     subdirs = [d for d in sparse_dir.iterdir() if d.is_dir()]
     if not subdirs:
@@ -70,18 +56,43 @@ def pick_largest_sparse_model(sparse_dir: Path) -> Path:
     return best
 
 
+def enhance_undistorted_images_clahe(images_dir: Path) -> None:
+    """Tăng tương phản cục bộ (CLAHE) cho ảnh undistorted trước MVS để phục hồi sàn trơn & vùng tối."""
+    img_paths = sorted(images_dir.glob("*.jpg"))
+    if not img_paths:
+        return
+
+    print(f"\n[TIỀN XỬ LÝ MVS] Tăng tương phản cục bộ (CLAHE) cho {len(img_paths)} ảnh undistorted...")
+    try:
+        import cv2
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        for p in img_paths:
+            img = cv2.imread(str(p))
+            if img is None:
+                continue
+            l, a, b = cv2.split(cv2.cvtColor(img, cv2.COLOR_BGR2LAB))
+            enhanced = cv2.cvtColor(cv2.merge([clahe.apply(l), a, b]), cv2.COLOR_LAB2BGR)
+            cv2.imwrite(str(p), enhanced, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        print("[OK] Đã tăng tương phản CLAHE (OpenCV).")
+    except ImportError:
+        from PIL import Image, ImageOps
+        for p in img_paths:
+            ImageOps.autocontrast(Image.open(p), cutoff=1).save(p, quality=95)
+        print("[OK] Đã tăng tương phản AutoContrast (PIL).")
+
+
 def clean_and_filter_pointcloud(
     input_ply: Path,
     clean_ply: Path,
     mesh_ply: Path,
-    voxel_size: float = 0.015,
+    voxel_size: float = 0.012,
     max_points_for_mesh: int = 1_500_000,
     poisson_depth: int = 9,
 ) -> None:
     import open3d as o3d
 
     print(f"\n{'=' * 70}")
-    print("[BƯỚC 7] Lọc nhiễu Point Cloud & Dựng Mesh bằng Open3D")
+    print("[BƯỚC 7] Lọc khối khép kín OBB (mềm) & Dựng Mesh bằng Open3D")
     print(f"{'=' * 70}\n")
 
     if not input_ply.exists():
@@ -94,19 +105,42 @@ def clean_and_filter_pointcloud(
         raise RuntimeError("Point cloud rỗng.")
 
     # 1. Voxel downsampling
-    pcd_down = pcd.voxel_down_sample(voxel_size=voxel_size)
-    print(f"Sau Voxel Downsample ({voxel_size}m): {len(pcd_down.points):,} điểm")
+    pcd = pcd.voxel_down_sample(voxel_size=voxel_size)
+    print(f"Sau Voxel Downsample ({voxel_size}m): {len(pcd.points):,} điểm")
 
-    # 2. Statistical Outlier Removal (SOR)
-    pcd_sor, _ = pcd_down.remove_statistical_outlier(nb_neighbors=30, std_ratio=1.5)
-    print(f"Sau Statistical Outlier Removal: {len(pcd_sor.points):,} điểm")
+    # 2. Xoay theo hệ trục chính (PCA) để xác định lõi rộng (giữ trọn trần thưa & mũi ban công)
+    pts = np.asarray(pcd.points)
+    center = pts.mean(axis=0)
+    centered = pts - center
+    _, eigvecs = np.linalg.eigh(np.cov(centered, rowvar=False))
+    pts_aligned = centered @ eigvecs
 
-    # 3. Radius Outlier Removal (ROR)
-    pcd_rad, _ = pcd_sor.remove_radius_outlier(nb_points=12, radius=voxel_size * 3.5)
-    print(f"Sau Radius Outlier Removal: {len(pcd_rad.points):,} điểm")
+    pcd_temp = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(pts_aligned))
+    pcd_core, _ = pcd_temp.remove_statistical_outlier(nb_neighbors=30, std_ratio=1.8)
+    pcd_core, _ = pcd_core.remove_radius_outlier(nb_points=5, radius=0.05)
+    core_pts = np.asarray(pcd_core.points)
 
-    # 4. Giữ lại cụm liên thông lớn nhất (DBSCAN)
-    labels = np.array(pcd_rad.cluster_dbscan(eps=voxel_size * 6.0, min_points=30, print_progress=False))
+    # Nới biên OBB rộng để ôm trọn trần, sàn (trục 0) và toàn bộ phần vươn của ban công
+    z_min, z_max = np.percentile(core_pts[:, 0], [0.05, 99.95])
+    z_pad = (z_max - z_min) * 0.15
+    x_min, x_max = np.percentile(core_pts[:, 1], [0.1, 99.9])
+    y_min, y_max = np.percentile(core_pts[:, 2], [0.1, 99.9])
+    xy_pad = 0.55
+
+    mask_box = (
+        (pts_aligned[:, 0] >= z_min - z_pad) & (pts_aligned[:, 0] <= z_max + z_pad) &
+        (pts_aligned[:, 1] >= x_min - xy_pad) & (pts_aligned[:, 1] <= x_max + xy_pad) &
+        (pts_aligned[:, 2] >= y_min - xy_pad) & (pts_aligned[:, 2] <= y_max + xy_pad)
+    )
+    pcd_cropped = pcd.select_by_index(np.where(mask_box)[0])
+    print(f"Sau cắt tia xa theo khung xoay OBB rộng: {len(pcd_cropped.points):,} điểm")
+
+    # 3. Lọc nhiễu rất nhẹ để bảo toàn các mảng trần & sàn mỏng
+    pcd_sor, _ = pcd_cropped.remove_statistical_outlier(nb_neighbors=30, std_ratio=2.2)
+    pcd_rad, _ = pcd_sor.remove_radius_outlier(nb_points=3, radius=0.05)
+
+    # 4. Giữ lại cụm công trình liên thông chính (DBSCAN)
+    labels = np.array(pcd_rad.cluster_dbscan(eps=0.18, min_points=20, print_progress=False))
     if len(labels) > 0 and labels.max() >= 0:
         counts = np.bincount(labels[labels >= 0])
         largest_cluster = int(np.argmax(counts))
@@ -116,11 +150,17 @@ def clean_and_filter_pointcloud(
     else:
         pcd_final = pcd_rad
 
+    # 5. Ước lượng vector pháp tuyến chuẩn hóa cho Point Cloud trước khi lưu
+    pcd_final.estimate_normals(
+        search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=0.08, max_nn=30)
+    )
+    pcd_final.normalize_normals()
+
     clean_ply.parent.mkdir(parents=True, exist_ok=True)
     o3d.io.write_point_cloud(str(clean_ply), pcd_final, write_ascii=False)
-    print(f"[OK] Đã lưu point cloud sạch: {clean_ply}")
+    print(f"[OK] Đã lưu point cloud khép kín: {clean_ply}")
 
-    # Giới hạn số điểm trước khi chạy MST Normal Orientation
+    # Giới hạn số điểm trước khi chạy Poisson Mesh
     if len(pcd_final.points) > max_points_for_mesh:
         ratio = max_points_for_mesh / len(pcd_final.points)
         print(f"Giảm mẫu ngẫu nhiên xuống {max_points_for_mesh:,} điểm (tỷ lệ {ratio:.2f}) để tối ưu dựng Mesh...")
@@ -128,11 +168,7 @@ def clean_and_filter_pointcloud(
     else:
         pcd_mesh_in = pcd_final
 
-    # 5. Ước lượng vector pháp tuyến & dựng lưới Poisson
-    print("Đang ước lượng vector pháp tuyến (k=15) và dựng lưới Poisson...")
-    pcd_mesh_in.estimate_normals(
-        search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 4.0, max_nn=30)
-    )
+    print("Đang định hướng pháp tuyến & dựng lưới Poisson...")
     pcd_mesh_in.orient_normals_consistent_tangent_plane(15)
 
     mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
@@ -156,7 +192,8 @@ def main():
     parser.add_argument("--from-step", type=int, default=1, choices=range(1, 8), help="Bắt đầu từ bước (1..7)")
     parser.add_argument("--stop-after-undistort", action="store_true", help="Dừng sau bước 4")
     parser.add_argument("--cpu-sfm", action="store_true", help="Chạy SfM bước 1-2 hoàn toàn trên CPU")
-    parser.add_argument("--voxel-size", type=float, default=0.015, help="Kích thước voxel lọc nhiễu (mét)")
+    parser.add_argument("--no-clahe", action="store_true", help="Tắt tăng tương phản CLAHE trước MVS")
+    parser.add_argument("--voxel-size", type=float, default=0.012, help="Kích thước voxel lọc nhiễu (mét)")
     parser.add_argument("--poisson-depth", type=int, default=9, help="Độ sâu cây octree cho Poisson Mesh")
     args = parser.parse_args()
 
@@ -170,7 +207,6 @@ def main():
     clean_ply = args.out_dir / "room_clean.ply"
     mesh_ply = args.out_dir / "room_mesh.ply"
 
-    # Nếu chỉ chạy bước 7 (Open3D), không cần kiểm tra binary colmap
     if args.from_step == 7:
         clean_and_filter_pointcloud(
             input_ply=fused_ply,
@@ -215,30 +251,22 @@ def main():
                 "--ImageReader.single_camera", "1",
                 ext_gpu_flag, use_gpu_sfm,
                 "--SiftExtraction.max_num_features", "8192",
+                "--SiftExtraction.peak_threshold", "0.004",
+                "--SiftExtraction.edge_threshold", "15",
             ],
             "1/7 Feature Extraction (SIFT)",
         )
 
-    # Bước 2: Sequential Matching
+    # Bước 2: Exhaustive Matching
     if args.from_step <= 2:
-        match_cmd = [
-            colmap_bin, "sequential_matcher",
-            "--database_path", str(db_path),
-            match_gpu_flag, use_gpu_sfm,
-            "--SequentialMatching.overlap", "12",
-            "--SequentialMatching.quadratic_overlap", "1",
-        ]
-        if new_cli:
-            match_cmd += ["--SequentialMatching.loop_detection", "1"]
-        else:
-            vocab_tree = find_vocab_tree(workspace_dir)
-            if vocab_tree is not None:
-                print(f"Phát hiện vocab tree: {vocab_tree} -> bật Loop Detection.")
-                match_cmd += [
-                    "--SequentialMatching.loop_detection", "1",
-                    "--SequentialMatching.vocab_tree_path", str(vocab_tree),
-                ]
-        run_cmd(match_cmd, "2/7 Sequential Feature Matching")
+        run_cmd(
+            [
+                colmap_bin, "exhaustive_matcher",
+                "--database_path", str(db_path),
+                match_gpu_flag, use_gpu_sfm,
+            ],
+            "2/7 Exhaustive Feature Matching",
+        )
 
     # Bước 3: Sparse Reconstruction
     if args.from_step <= 3:
@@ -251,7 +279,9 @@ def main():
                 "--Mapper.ba_refine_focal_length", "1",
                 "--Mapper.ba_refine_principal_point", "0",
                 "--Mapper.ba_refine_extra_params", "1",
-                "--Mapper.min_num_matches", "15",
+                "--Mapper.min_num_matches", "10",
+                "--Mapper.abs_pose_min_num_inliers", "15",
+                "--Mapper.abs_pose_min_inlier_ratio", "0.15",
             ],
             "3/7 Sparse Reconstruction (Incremental SfM)",
         )
@@ -276,15 +306,19 @@ def main():
         print(f"\n[DỪNG] Đã hoàn thành tới bước 4. Chạy tiếp MVS bằng: python src/{script_name} --from-step 5")
         return
 
-    # Bước 5: PatchMatch Stereo
+    # Bước 5: CLAHE + PatchMatch Stereo
     if args.from_step <= 5:
+        if not args.no_clahe:
+            enhance_undistorted_images_clahe(dense_dir / "images")
         run_cmd(
             [
                 colmap_bin, "patch_match_stereo",
                 "--workspace_path", str(dense_dir),
                 "--workspace_format", "COLMAP",
                 "--PatchMatchStereo.geom_consistency", "1",
-                "--PatchMatchStereo.window_radius", "5",
+                "--PatchMatchStereo.window_radius", "9",
+                "--PatchMatchStereo.filter_min_ncc", "0.01",
+                "--PatchMatchStereo.filter_geom_consistency_max_cost", "2.0",
                 "--PatchMatchStereo.num_iterations", "5",
             ],
             "5/7 Dense Stereo Matching (PatchMatch - yêu cầu CUDA)",
@@ -298,8 +332,10 @@ def main():
                 "--workspace_path", str(dense_dir),
                 "--workspace_format", "COLMAP",
                 "--input_type", "geometric",
+                "--StereoFusion.min_num_pixels", "2",
+                "--StereoFusion.max_reproj_error", "4.5",
+                "--StereoFusion.max_depth_error", "0.03",
                 "--output_path", str(fused_ply),
-                "--StereoFusion.min_num_pixels", "3",
             ],
             "6/7 Stereo Fusion -> fused.ply",
         )
