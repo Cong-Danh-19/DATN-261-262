@@ -69,6 +69,17 @@ hệ toạ độ của BIM (mét): **căn chỉnh thô** từ ≥ 3 cặp điể
   (`transformation.txt` ma trận 4×4 có scale, `metrics.json`, `cleaned_pc.ply`).
 - Tuỳ chọn hay dùng: `--crop-margin 2` (bỏ cây cối / giàn giáo ngoài hộp bao BIM ± 2 m), `--voxels 0.5 0.2 0.1`
   (khi căn chỉnh thô còn lệch xa, hoặc cloud nhiễu), `--show` (xem kết quả chồng lên BIM).
+- **Chọn điểm có hỗ trợ** (tuỳ chọn của `pick`, mặc định vẫn như cũ):
+  - `--guided`: chọn **từng cặp** (cloud → BIM). Từ cặp thứ 3 in ngay sai số từng cặp, tách **lệch ngang /
+    lệch cao**, **tỉ số khoảng cách** (cặp đúng thì BIM ÷ cloud bằng nhau) và **độ nghiêng sàn**; nhấn `r` để
+    chọn lại ngay cặp vừa chọn. Từ cặp thứ 4, vùng **dự đoán** trên BIM được tô hồng. File lưu sau mỗi cặp.
+  - `--repick K`: chỉ chọn lại cặp số K trong `picks.json` đã có. `--guided --append`: chọn tiếp vào file đã có.
+  - `--snap`: bắt dính điểm click vào **góc/cạnh** gần nhất (giao của 2–3 mặt phẳng quanh điểm click);
+    `--snap-tgt 0.4` (m, trên BIM), `--snap-src` (đơn vị cloud, 0 = tự động).
+  ```
+  python src/04_registration.py pick --guided --snap --source <cloud> --target <bim_merged.ply> --picks data/reg/picks.json
+  python src/04_registration.py pick --repick 4 --snap --source <cloud> --target <bim_merged.ply> --picks data/reg/picks.json
+  ```
 - **Chọn điểm**: góc sắc nét có ở **cả hai** bên (góc mái, chân cột, góc sàn), rải rộng, **không cùng một mặt
   phẳng**; tránh giàn giáo, cây, chi tiết lặp lại. Sau `pick`, scale phải hợp lý và không có cảnh báo "nghi cặp …".
 

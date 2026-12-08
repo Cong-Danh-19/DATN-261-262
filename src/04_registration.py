@@ -16,6 +16,14 @@ Có 4 chế độ (perturb dùng cho thực nghiệm có đáp án, ví dụ b�
        python src/04_registration.py pick --source data/pc_output/fused.ply \
               --target data/bim/bim_merged.ply --picks data/reg/picks.json
 
+     Tuỳ chọn giúp chọn điểm nhanh và ít sai hơn:
+       --guided         chọn TỪNG CẶP; sau mỗi cặp in sai số (tách ngang / cao), tỉ số khoảng cách,
+                        độ nghiêng; từ cặp thứ 4 tô HỒNG vùng dự đoán trên BIM; [r] chọn lại ngay cặp vừa chọn
+       --append         (cùng --guided) chọn tiếp vào file picks đã có, không phải làm lại từ đầu
+       --repick K       chỉ chọn lại cặp số K trong file picks đã có (giữ nguyên các cặp khác)
+       --snap           bắt dính điểm click vào góc/cạnh gần nhất (giao của các mặt phẳng)
+       python src/04_registration.py pick --guided --snap --source ... --target ... --picks ...
+
   3) run   : làm sạch + căn chỉnh thô từ picks.json + ICP + xuất kết quả
        python src/04_registration.py run --source data/pc_output/fused.ply \
               --target data/bim/bim_merged.ply --picks data/reg/picks.json \
@@ -357,8 +365,54 @@ def color_by_height(pc):
     return out
 
 
-def check_picks(p_src, p_tgt):
-    """In sai số từng cặp sau căn chỉnh thô + cảnh báo các trường hợp dễ sai. Trả về (T, s, resid)."""
+def pair_diagnostics(P, Q, T):
+    """Chẩn đoán từng cặp: lệch ngang / lệch cao (trục Z của BIM là trục đứng) và tỉ số khoảng cách.
+    Trả về list dict cho từng cặp."""
+    P, Q = np.asarray(P, float), np.asarray(Q, float)
+    r = (np.c_[P, np.ones(len(P))] @ T.T)[:, :3] - Q
+    n = len(P)
+    ratios = np.full(n, np.nan)
+    if n >= 3:
+        dp = np.linalg.norm(P[:, None] - P[None], axis=2)
+        dq = np.linalg.norm(Q[:, None] - Q[None], axis=2)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            R = dq / dp
+        np.fill_diagonal(R, np.nan)
+        med = np.nanmedian(R)
+        ratios = np.nanmedian(R, axis=1) / med - 1.0        # lệch tỉ số so với trung vị (vd 0.2 = 20%)
+    return [dict(total=float(np.linalg.norm(r[i])), horiz=float(np.linalg.norm(r[i, :2])),
+                 vert=float(r[i, 2]), ratio_dev=float(ratios[i])) for i in range(n)]
+
+
+def estimate_up(pc, max_points=200000):
+    """Ước lượng trục đứng của point cloud (một trong 3 hướng mặt phẳng chính, chọn hướng mỏng nhất).
+    Dùng để phát hiện phép căn thô bị NGHIÊNG khi các điểm chọn ở độ cao không thống nhất."""
+    q = pc
+    if len(q.points) > max_points:
+        q = q.random_down_sample(max_points / len(q.points))
+    q = o3d.geometry.PointCloud(q.points)
+    v = auto_voxel(q, 0.004)
+    q.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=v * 4, max_nn=30))
+    N = np.asarray(q.normals)
+    X = np.asarray(q.points)
+    _, vecs = np.linalg.eigh(N.T @ N)          # 3 hướng chính của các mặt phẳng (sàn/trần + 2 hướng tường)
+    # Trục đứng = hướng mà công trình "mỏng" nhất (chiều cao tầng/nhà nhỏ hơn chiều ngang)
+    ext = [np.subtract(*np.percentile(X @ vecs[:, k], [98, 2])) for k in range(3)]
+    up = vecs[:, int(np.argmin(ext))]
+    for _ in range(3):                         # tinh chỉnh: trung bình các pháp tuyến gần trục đứng (sàn, trần)
+        c = N @ up
+        sel = np.abs(c) > np.cos(np.radians(15))
+        if sel.sum() < 100:
+            break
+        up = (N[sel] * np.sign(c[sel])[:, None]).mean(0)
+        up /= np.linalg.norm(up)
+    return up
+
+
+def check_picks(p_src, p_tgt, vert_warn=0.25, ratio_warn=0.15, up_src=None, tilt_warn=2.0):
+    """In sai số từng cặp sau căn chỉnh thô + cảnh báo các trường hợp dễ sai. Trả về (T, s, resid).
+    Ngoài sai số tổng, tách thành LỆCH NGANG và LỆCH CAO (Z của BIM) và kiểm tra tỉ số khoảng cách:
+    cặp đúng thì khoảng cách trên BIM / khoảng cách trên cloud gần bằng nhau với mọi cặp."""
     P, Q = np.asarray(p_src, float), np.asarray(p_tgt, float)
     for name, X in (("point cloud", P), ("BIM", Q)):
         sv = np.linalg.svd(X - X.mean(0), compute_uv=False)
@@ -367,10 +421,18 @@ def check_picks(p_src, p_tgt):
         if len(X) >= 4 and sv[2] < 0.02 * sv[0]:
             print(f"[WARN] Các điểm trên {name} gần như cùng một mặt phẳng: nên có ít nhất 1 điểm ở độ cao khác.")
     T, s = umeyama(P, Q, with_scale=True)
-    resid = np.linalg.norm((np.c_[P, np.ones(len(P))] @ T.T)[:, :3] - Q, axis=1)
+    diag = pair_diagnostics(P, Q, T)
+    resid = np.array([d["total"] for d in diag])
     print("[PICKS] Sai số từng cặp sau căn chỉnh thô (đơn vị của BIM):")
-    for i, r in enumerate(resid, 1):
-        print(f"        cặp {i}: {r:.3f}")
+    print("        cặp   tổng    ngang    cao     lệch tỉ số khoảng cách")
+    for i, d in enumerate(diag, 1):
+        flags = []
+        if abs(d["vert"]) > vert_warn:
+            flags.append("LỆCH CAO: hai bên chọn ở độ cao khác nhau?")
+        if np.isfinite(d["ratio_dev"]) and abs(d["ratio_dev"]) > ratio_warn:
+            flags.append("tỉ số lệch: nghi nhầm vị trí")
+        rd = f"{d['ratio_dev']*100:+5.0f}%" if np.isfinite(d["ratio_dev"]) else "   -  "
+        print(f"        {i:>3}  {d['total']:6.3f}  {d['horiz']:6.3f}  {d['vert']:+6.3f}   {rd}   {'  '.join(flags)}")
     if len(P) >= 4:
         # Bỏ lần lượt từng cặp, căn bằng các cặp còn lại: bỏ đúng cặp chọn sai thì phần còn lại khớp rất tốt
         score = []
@@ -380,15 +442,34 @@ def check_picks(p_src, p_tgt):
             score.append(np.linalg.norm((np.c_[P[k], np.ones(k.sum())] @ Ti.T)[:, :3] - Q[k], axis=1).mean())
         score = np.array(score)
         j = int(score.argmin())
-        if score[j] < 0.5 * np.median(score) and resid.mean() > 2 * score[j]:
+        if score[j] < 0.5 * np.median(score) and resid.mean() > 2 * score[j] and resid.mean() > 0.05:
             print(f"[WARN] Nghi cặp {j + 1} chọn sai: bỏ cặp này thì sai số TB các cặp còn lại giảm từ "
-                  f"{resid.mean():.3f} xuống {score[j]:.3f}. Nên chọn lại điểm đó.")
+                  f"{resid.mean():.3f} xuống {score[j]:.3f}. Chọn lại riêng cặp đó: thêm  --repick {j + 1}")
+    if up_src is not None:
+        up_bim = T[:3, :3] @ np.asarray(up_src, float)
+        tilt = float(np.degrees(np.arccos(min(1.0, abs(up_bim[2]) / np.linalg.norm(up_bim)))))
+        print(f"[PICKS] Độ nghiêng của sàn point cloud sau căn thô: {tilt:.1f}° (lý tưởng ~0°)")
+        if tilt > tilt_warn:
+            print(f"[WARN] Căn thô bị nghiêng {tilt:.1f}°: thường do các điểm trên point cloud và trên BIM KHÔNG "
+                  "cùng độ cao (vd. một bên bấm sàn, bên kia bấm đỉnh khối đế). Chọn lại cho cùng độ cao.")
     print(f"[PICKS] scale = {s:.4f}, sai số TB = {resid.mean():.3f}, lớn nhất = {resid.max():.3f}")
     return T, s, resid
 
 
+def _display_offset(pts):
+    """Toạ độ lớn (vd. 1 202 000 m) làm cửa sổ 3D (float32) rung hình và chọn điểm kém chính xác:
+    hiển thị trong hệ dời về gần gốc, còn toạ độ trả về vẫn là toạ độ gốc."""
+    c = np.round(np.median(np.asarray(pts), axis=0), 0)
+    return c if np.abs(c).max() > 1e4 else np.zeros(3)
+
+
 def pick_points(pc, title):
     pc = color_by_height(pc)
+    pts0 = np.asarray(pc.points).copy()
+    off = _display_offset(pts0)
+    if off.any():
+        pc = o3d.geometry.PointCloud(pc)
+        pc.points = o3d.utility.Vector3dVector(pts0 - off)
     print(f"\n=== {title} ===")
     print("  SHIFT + Click trái : chọn điểm      SHIFT + Click phải : bỏ điểm vừa chọn")
     print("  Chọn >= 4 điểm dễ nhận ra (góc tường, chân cột, góc cửa), THEO CÙNG MỘT THỨ TỰ ở cả 2 cửa sổ.")
@@ -399,20 +480,225 @@ def pick_points(pc, title):
     vis.run()
     vis.destroy_window()
     idx = vis.get_picked_points()
-    return np.asarray(pc.points)[idx].tolist()
+    return pts0[idx].tolist()
+
+
+def snap_to_corner(pts, tree, p, radius, min_frac=0.12):
+    """Bắt dính điểm vừa click vào GÓC gần nhất: tìm tối đa 3 mặt phẳng (sàn/mặt trên + 2 mặt đứng)
+    trong bán kính radius quanh điểm click rồi lấy giao điểm. 3 mặt -> góc; 2 mặt -> điểm gần nhất trên
+    đường giao (cạnh). Không tìm được / giao điểm quá xa -> giữ nguyên điểm click."""
+    p = np.asarray(p, float)
+    _, idx, _ = tree.search_radius_vector_3d(p, radius)
+    if len(idx) < 60:
+        return p, "giữ nguyên (ít điểm xung quanh)"
+    nb = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(pts[np.asarray(idx)]))
+    planes, rest = [], nb
+    for _ in range(4):
+        if len(rest.points) < max(30, min_frac * len(idx)):
+            break
+        model, inl = rest.segment_plane(distance_threshold=radius * 0.06, ransac_n=3, num_iterations=300)
+        if len(inl) < max(30, min_frac * len(idx)):
+            break
+        n = np.asarray(model[:3], float)
+        nn = np.linalg.norm(n)
+        n, d = n / nn, model[3] / nn
+        if all(abs(n @ q[0]) < 0.8 for q in planes):        # khác hướng các mặt đã có (> ~37°)
+            planes.append((n, d))
+        rest = rest.select_by_index(inl, invert=True)
+        if len(planes) == 3:
+            break
+    if len(planes) == 3:
+        N = np.array([q[0] for q in planes]); dvec = -np.array([q[1] for q in planes])
+        if abs(np.linalg.det(N)) > 0.2:
+            c = np.linalg.solve(N, dvec)
+            if np.linalg.norm(c - p) < radius:
+                return c, f"bắt dính vào GÓC (3 mặt), dịch {np.linalg.norm(c - p):.3f}"
+    if len(planes) >= 2:
+        (n1, d1), (n2, d2) = planes[:2]
+        u = np.cross(n1, n2)
+        if np.linalg.norm(u) > 0.3:
+            u /= np.linalg.norm(u)
+            A = np.array([n1, n2, u]); b = np.array([-d1, -d2, u @ p])
+            c = np.linalg.solve(A, b)
+            if np.linalg.norm(c - p) < radius:
+                return c, f"bắt dính vào CẠNH (2 mặt), dịch {np.linalg.norm(c - p):.3f}"
+    return p, "giữ nguyên (không thấy góc/cạnh rõ)"
+
+
+class _Picker:
+    """Cửa sổ chọn 1 điểm, nhớ góc nhìn giữa các lần mở và có thể tô sáng vùng dự đoán."""
+    def __init__(self, pc, title, snap_radius=0.0):
+        self.base = color_by_height(pc)
+        self.pts = np.asarray(self.base.points)
+        self.off = _display_offset(self.pts)
+        self.disp = o3d.utility.Vector3dVector(self.pts - self.off) if self.off.any() else self.base.points
+        self.cols = np.asarray(self.base.colors).copy()
+        self.title, self.view = title, None
+        self.snap_radius = snap_radius
+        self.tree = o3d.geometry.KDTreeFlann(self.base) if snap_radius > 0 else None
+
+    def pick_one(self, hint="", predict=None, predict_radius=1.0):
+        pc = o3d.geometry.PointCloud(self.disp)
+        cols = self.cols.copy()
+        if predict is not None:                                    # tô hồng vùng dự đoán
+            near = np.linalg.norm(self.pts - predict, axis=1) < predict_radius
+            cols[near] = [1.0, 0.0, 1.0]
+        pc.colors = o3d.utility.Vector3dVector(cols)
+        print(f"\n=== {self.title} === {hint}")
+        print("  SHIFT + Click trái chọn ĐÚNG 1 điểm (chọn nhầm: SHIFT + Click phải), rồi nhấn Q.  "
+              "Không chọn gì + Q = kết thúc.")
+        vis = o3d.visualization.VisualizerWithEditing()
+        vis.create_window(window_name=f"{self.title} {hint}", width=1280, height=800)
+        vis.add_geometry(pc)
+        ctr = vis.get_view_control()
+        if self.view is not None:
+            try:
+                ctr.convert_from_pinhole_camera_parameters(self.view, allow_arbitrary=True)
+            except TypeError:
+                ctr.convert_from_pinhole_camera_parameters(self.view)
+        if predict is not None:
+            ctr.set_lookat(np.asarray(predict) - self.off)
+        vis.run()
+        try:
+            self.view = ctr.convert_to_pinhole_camera_parameters()
+        except Exception:
+            pass
+        vis.destroy_window()
+        idx = vis.get_picked_points()
+        if not idx:
+            return None
+        p = self.pts[idx[-1]].copy()
+        if self.tree is not None:
+            q, msg = snap_to_corner(self.pts, self.tree, p, self.snap_radius)
+            print(f"  điểm click {np.round(p, 3).tolist()} -> {msg} -> {np.round(q, 3).tolist()}")
+            p = q
+        else:
+            print(f"  điểm chọn {np.round(p, 3).tolist()}")
+        return p
+
+
+def _save_picks(path, P, Q):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"source_points": [list(map(float, p)) for p in P],
+                   "target_points": [list(map(float, q)) for q in Q]}, f, indent=2)
+
+
+def _ask(msg):
+    try:
+        return input(msg).strip().lower()
+    except EOFError:
+        return ""
+
+
+def _snap_radii(a, src, tgt):
+    if not a.snap:
+        return 0.0, 0.0
+    rs = a.snap_src if a.snap_src > 0 else 0.015 * float(np.linalg.norm(robust_extent(src.points)))
+    rt = a.snap_tgt
+    print(f"[SNAP] bật bắt dính góc: bán kính point cloud = {rs:.3f} (đơn vị cloud), BIM = {rt:.3f} m")
+    return rs, rt
+
+
+def guided_pair(sp, tp, P, Q, label):
+    """Chọn 1 cặp: điểm trên cloud trước, rồi trên BIM (có vùng dự đoán nếu đã có >= 3 cặp)."""
+    p = sp.pick_one(f"[{label}: điểm trên POINT CLOUD]")
+    if p is None:
+        return None, None
+    pred, rad = None, 1.0
+    if len(P) >= 3:
+        T, _ = umeyama(P, Q, with_scale=True)
+        pred = (T @ np.r_[p, 1.0])[:3]
+        res = np.linalg.norm((np.c_[np.asarray(P), np.ones(len(P))] @ T.T)[:, :3] - np.asarray(Q), axis=1)
+        rad = float(np.clip(3 * res.mean(), 0.5, 3.0))
+        print(f"  [DỰ ĐOÁN] điểm tương ứng trên BIM khoảng {np.round(pred, 2).tolist()} "
+              f"(vùng tô HỒNG, bán kính {rad:.1f} m)")
+    q = tp.pick_one(f"[{label}: điểm tương ứng trên BIM]", predict=pred, predict_radius=rad)
+    if q is None:
+        return None, None
+    if pred is not None:
+        e = q - pred
+        print(f"  So với dự đoán: lệch ngang {np.linalg.norm(e[:2]):.2f} m, lệch cao {e[2]:+.2f} m")
+    return p, q
+
+
+def cmd_pick_guided(a, src, tgt, up=None):
+    rs, rt = _snap_radii(a, src, tgt)
+    sp = _Picker(src, "POINT CLOUD (COLMAP)", rs)
+    tp = _Picker(tgt, "BIM", rt)
+    P, Q = [], []
+    if getattr(a, "append", False) and os.path.exists(a.picks):
+        with open(a.picks) as f:
+            js = json.load(f)
+        P = [np.asarray(p, float) for p in js["source_points"]]
+        Q = [np.asarray(q, float) for q in js["target_points"]]
+        print(f"[GUIDED] --append: đã nạp {len(P)} cặp từ {a.picks}, chọn tiếp từ cặp {len(P) + 1}.")
+        if len(P) >= 3:
+            check_picks(P, Q, up_src=up)
+    print("[GUIDED] Chọn từng CẶP: 1 điểm trên point cloud rồi điểm tương ứng trên BIM. "
+          f"Mục tiêu {a.n} cặp. Từ cặp thứ 4, vị trí dự đoán trên BIM được tô HỒNG.")
+    while len(P) < a.n:
+        k = len(P) + 1
+        p, q = guided_pair(sp, tp, P, Q, f"cặp {k}/{a.n}")
+        if p is None:
+            if len(P) >= 3 and _ask("Kết thúc với số cặp hiện có? [y/N] ") == "y":
+                break
+            continue
+        P.append(p); Q.append(q)
+        if len(P) >= 3:
+            check_picks(P, Q, up_src=up)
+            ans = _ask(f"Cặp {k}: [Enter] = giữ   r = chọn lại cặp này   q = giữ và kết thúc : ")
+            if ans == "r":
+                P.pop(); Q.pop()
+                continue
+            _save_picks(a.picks, P, Q)
+            if ans == "q" and len(P) >= 3:
+                break
+    return P, Q
+
+
+def cmd_repick(a, src, tgt, up=None):
+    with open(a.picks) as f:
+        js = json.load(f)
+    P, Q = [list(p) for p in js["source_points"]], [list(q) for q in js["target_points"]]
+    k = a.repick
+    if not 1 <= k <= len(P):
+        raise SystemExit(f"[ERROR] --repick phải trong khoảng 1..{len(P)}")
+    rs, rt = _snap_radii(a, src, tgt)
+    sp = _Picker(src, "POINT CLOUD (COLMAP)", rs)
+    tp = _Picker(tgt, "BIM", rt)
+    Po, Qo = [p for i, p in enumerate(P) if i != k - 1], [q for i, q in enumerate(Q) if i != k - 1]
+    print(f"[REPICK] Chọn lại cặp {k}; giữ nguyên {len(Po)} cặp còn lại.")
+    while True:
+        p, q = guided_pair(sp, tp, Po, Qo, f"chọn lại cặp {k}")
+        if p is None:
+            raise SystemExit("[STOP] Không chọn điểm, giữ nguyên file cũ.")
+        P2, Q2 = list(Po), list(Qo)
+        P2.insert(k - 1, p); Q2.insert(k - 1, q)
+        check_picks(P2, Q2, up_src=up)
+        if _ask(f"Giữ cặp {k} mới? [Enter] = giữ   r = chọn lại : ") != "r":
+            return P2, Q2
 
 
 def cmd_pick(a):
     src = load_pc(a.source, a.source_scale)
     tgt = load_pc(a.target)
-    p_src = pick_points(src, "1/2  POINT CLOUD (COLMAP)")
-    p_tgt = pick_points(tgt, "2/2  BIM")
+    up = None
+    try:
+        up = estimate_up(src)
+    except Exception as e:                       # không bắt buộc: chỉ để cảnh báo độ nghiêng
+        print(f"[WARN] Không ước lượng được trục đứng của point cloud ({e}); bỏ qua kiểm tra độ nghiêng.")
+    if a.repick:
+        p_src, p_tgt = cmd_repick(a, src, tgt, up)
+    elif a.guided:
+        p_src, p_tgt = cmd_pick_guided(a, src, tgt, up)
+    else:
+        p_src = pick_points(src, "1/2  POINT CLOUD (COLMAP)")
+        p_tgt = pick_points(tgt, "2/2  BIM")
     if len(p_src) != len(p_tgt) or len(p_src) < 3:
         raise SystemExit(f"[ERROR] Cần >=3 cặp và số điểm 2 bên bằng nhau (đang có {len(p_src)} vs {len(p_tgt)}).")
-    os.makedirs(os.path.dirname(os.path.abspath(a.picks)), exist_ok=True)
-    with open(a.picks, "w") as f:
-        json.dump({"source_points": p_src, "target_points": p_tgt}, f, indent=2)
-    _, s, _ = check_picks(p_src, p_tgt)
+    _save_picks(a.picks, p_src, p_tgt)
+    _, s, _ = check_picks(p_src, p_tgt, up_src=up)
     print(f"[DONE] Đã lưu {len(p_src)} cặp điểm vào {a.picks}. Scale ước lượng = {s:.4f}")
 
 
@@ -457,9 +743,23 @@ def register(src_raw, tgt, p_src, p_tgt, out, std_ratio=2.0, voxels=(0.10, 0.05,
         print(f"[CROP] giữ {len(idx):,}/{n0:,} điểm nằm trong hộp bao BIM ± {crop_margin} m")
     eval_dist = voxels[-1] * 2.5
     I = np.eye(4)
-    before = evaluate(src_init, tgt, I, eval_dist)
-    T_icp = run_icp(src_init, tgt, I, voxels=voxels, refine_scale=refine_scale)
-    after = evaluate(src_init, tgt, T_icp, eval_dist)
+    # BIM dùng toạ độ thực (vd. VN-2000: x ~ 403 000, y ~ 1 202 000 m). ICP tính trực tiếp trên số lớn như vậy
+    # sẽ mất ổn định (xoay quanh gốc toạ độ ở rất xa) -> chạy ICP trong hệ cục bộ quanh tâm BIM rồi đổi ngược lại.
+    c = np.round(tgt.get_axis_aligned_bounding_box().get_center(), 0)
+    Tc, Tc_inv = np.eye(4), np.eye(4)
+    Tc[:3, 3], Tc_inv[:3, 3] = c, -c
+    if np.abs(c).max() > 1e4:
+        print(f"[INFO] BIM ở toạ độ lớn {np.round(c, 0).tolist()} -> ICP chạy trong hệ cục bộ quanh tâm BIM")
+    src_l = o3d.geometry.PointCloud(src_init).transform(Tc_inv)
+    tgt_l = o3d.geometry.PointCloud(tgt).transform(Tc_inv)
+    before = evaluate(src_l, tgt_l, I, eval_dist)
+    T_icp_l = run_icp(src_l, tgt_l, I, voxels=voxels, refine_scale=refine_scale)
+    after = evaluate(src_l, tgt_l, T_icp_l, eval_dist)
+    if after["fitness"] < before["fitness"]:
+        print(f"[WARN] ICP làm kết quả kém đi (fitness {before['fitness']:.3f} -> {after['fitness']:.3f}): "
+              "giữ kết quả căn thô. Kiểm tra lại cặp điểm hoặc thử --voxels lớn hơn.")
+        T_icp_l, after = I, before
+    T_icp = Tc @ T_icp_l @ Tc_inv
     T = T_icp @ T0          # tổng hợp: COLMAP -> (thô) -> (ICP) -> BIM
 
     # 4) lưu kết quả
@@ -487,10 +787,11 @@ def register(src_raw, tgt, p_src, p_tgt, out, std_ratio=2.0, voxels=(0.10, 0.05,
     print(f"[DONE] Kết quả tại {out}")
 
     if show:
-        reg.paint_uniform_color([1.0, 0.3, 0.0])   # cam = point cloud
-        t = o3d.geometry.PointCloud(tgt)
+        r = o3d.geometry.PointCloud(reg).transform(Tc_inv)   # hiển thị trong hệ cục bộ (tránh rung hình khi toạ độ lớn)
+        r.paint_uniform_color([1.0, 0.3, 0.0])     # cam = point cloud
+        t = o3d.geometry.PointCloud(tgt).transform(Tc_inv)
         t.paint_uniform_color([0.2, 0.4, 1.0])     # xanh = BIM
-        o3d.visualization.draw_geometries([t, reg], window_name="Cam: point cloud | Xanh: BIM")
+        o3d.visualization.draw_geometries([t, r], window_name="Cam: point cloud | Xanh: BIM")
     return T, metrics
 
 
@@ -608,10 +909,19 @@ def main():
     p.add_argument("--source", required=True); p.add_argument("--target", required=True)
     p.add_argument("--picks", required=True)
     p.add_argument("--source-scale", type=float, default=1.0, help="đổi đơn vị point cloud, vd mm->m: 0.001")
+    p.add_argument("--guided", action="store_true",
+                   help="chọn TỪNG CẶP, kiểm tra ngay sau mỗi cặp, dự đoán vị trí trên BIM từ cặp thứ 4")
+    p.add_argument("--n", type=int, default=5, help="số cặp muốn chọn ở chế độ --guided")
+    p.add_argument("--append", action="store_true", help="dùng với --guided: chọn tiếp vào file --picks đã có")
+    p.add_argument("--repick", type=int, default=0, help="chỉ chọn lại cặp số K trong file --picks đã có")
+    p.add_argument("--snap", action="store_true", help="bắt dính điểm click vào góc/cạnh gần nhất")
+    p.add_argument("--snap-src", type=float, default=0.0,
+                   help="bán kính tìm góc trên point cloud (đơn vị cloud). 0 = tự động (1.5%% kích thước cảnh)")
+    p.add_argument("--snap-tgt", type=float, default=0.4, help="bán kính tìm góc trên BIM (m)")
 
     r = sub.add_parser("run")
     r.add_argument("--source", required=True, help="point cloud COLMAP (.ply)")
-    r.add_argument("--target", required=True, help="bim_full_points.ply từ 03_bim_parser.py")
+    r.add_argument("--target", required=True, help="bim_merged.ply từ 03_bim_parser.py")
     r.add_argument("--picks", default="data/reg/picks.json", help="file JSON tạo bởi lệnh pick")
     r.add_argument("--out", required=True)
     r.add_argument("--std-ratio", type=float, default=2.0, help="nhỏ hơn = lọc nhiễu mạnh hơn")
